@@ -1,127 +1,35 @@
 #!/usr/bin/env python3
-"""Общая карта позиционирования для практикума MBA.
+"""Карта позиционирования с именными работами и журналом преподавателя.
 
-Локальный запуск: python3 app.py
-Экран группы: http://127.0.0.1:8000/?room=mba-01
-Экран преподавателя: http://127.0.0.1:8000/?room=mba-01&view=teacher
-Сборка для GitHub Pages: python3 app.py pages https://ИМЯ-СЕРВИСА.onrender.com
-
-Python-сервер хранит расстановки в памяти. Разметка страницы и интерактивная
-карта находятся ниже в HTML_TEMPLATE. Отдельная установка зависимостей не нужна.
+Локальный запуск: задайте TEACHER_PASSWORD и выполните python3 app.py.
+На Render также задайте DATABASE_URL. Для сборки статической страницы:
+python3 app.py pages https://ИМЯ-СЕРВИСА.onrender.com
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import html
 import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
-from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from records import ApiError, Records
+
 COMPANIES = {"mwb", "des", "wagen"}
 ROOM_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,48}")
-JOIN_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
-ROOM_LIFETIME = 2 * 60 * 60
-MAX_ROOMS = 128
-MAX_PARTICIPANTS = 200
-MAX_BODY = 4096
-
-
-class ApiError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
-
-
-@dataclass
-class Participant:
-    number: int
-    points: dict = field(default_factory=dict)
-
-
-@dataclass
-class Room:
-    last_seen: float
-    generation: str = field(default_factory=lambda: secrets.token_hex(12))
-    members: dict = field(default_factory=dict)  # собственный секрет → участник
-    join_tokens: dict = field(default_factory=dict)  # ключ повторного входа → секрет
-
-
-class Classroom:
-    """Все изменения и снимки данных одной комнаты выполняются под блокировкой."""
-    def __init__(self):
-        self.rooms = {}
-        self.lock = threading.Lock()
-        self.next_cleanup = 0.0
-
-    def cleanup(self):
-        now = time.monotonic()
-        if now < self.next_cleanup:
-            return
-        with self.lock:
-            for name in list(self.rooms):
-                if now - self.rooms[name].last_seen >= ROOM_LIFETIME:
-                    del self.rooms[name]
-            self.next_cleanup = now + 30
-
-    def get_room(self, name):
-        # Вызывается под self.lock.
-        room = self.rooms.get(name)
-        if room:
-            now = time.monotonic()
-            if now - room.last_seen >= ROOM_LIFETIME:
-                del self.rooms[name]
-                return None
-            room.last_seen = now
-        return room
-
-    def snapshot(self, name):
-        with self.lock:
-            room = self.get_room(name)
-            members = room.members.values() if room else ()
-            return {"generation": room.generation if room else None, "participants": [
-                {"id": p.number, "points": {k: v.copy() for k, v in p.points.items()}}
-                for p in members
-            ]}
-
-    def join(self, name, key):
-        if key is not None and (not isinstance(key, str) or not JOIN_KEY_PATTERN.fullmatch(key)):
-            raise ApiError(400, "Некорректный ключ входа")
-        with self.lock:
-            room = self.get_room(name)
-            if room is None:
-                if len(self.rooms) >= MAX_ROOMS:
-                    raise ApiError(503, "Достигнут лимит активных комнат")
-                room = self.rooms[name] = Room(time.monotonic())
-            token = room.join_tokens.get(key) if key else None
-            if token is None:
-                if len(room.members) >= MAX_PARTICIPANTS:
-                    raise ApiError(409, "В этой комнате достигнут лимит участников")
-                token = secrets.token_urlsafe(32)
-                room.members[token] = Participant(len(room.members) + 1)
-                if key:
-                    room.join_tokens[key] = token
-            return {"id": room.members[token].number, "token": token, "generation": room.generation}
-
-    def change(self, name, token, company=None, point=None):
-        with self.lock:
-            room = self.get_room(name)
-            member = room.members.get(token) if room and isinstance(token, str) else None
-            if member is None:
-                raise ApiError(401, "Сеанс истёк. Подключитесь к комнате заново")
-            if company is None:
-                member.points.clear()
-            else:
-                member.points[company] = point
-            return {"ok": True}
+MAX_BODY = 64 * 1024
+ADMIN_SESSION_SECONDS = 8 * 60 * 60
 
 
 def read_room(value):
@@ -144,6 +52,42 @@ def render_html(api_base=""):
     return HTML_TEMPLATE.replace("__API_BASE__", html.escape(api_base, quote=True))
 
 
+class TeacherAccess:
+    def __init__(self, password):
+        secret = password.encode("utf-8")
+        self.password_hash = hashlib.sha256(secret).digest()
+        self.signing_key = hashlib.pbkdf2_hmac("sha256", secret, b"mwb-classroom-teacher-v2", 480000)
+        self.attempts = {}
+        self.lock = threading.Lock()
+
+    def signature(self, payload):
+        return hmac.digest(self.signing_key, payload.encode("ascii"), "sha256").hex()
+
+    def login(self, password, client):
+        if not isinstance(password, str) or not 1 <= len(password) <= 1024:
+            raise ApiError(400, "Введите пароль преподавателя")
+        now = time.time()
+        with self.lock:
+            self.attempts = {ip: attempts for ip, attempts in self.attempts.items() if attempts[1] > now}
+            count, until = self.attempts.get(client, (0, now + 60))
+            if count >= 12:
+                raise ApiError(429, "Слишком много попыток. Повторите вход через минуту")
+            if not hmac.compare_digest(self.password_hash, hashlib.sha256(password.encode("utf-8")).digest()):
+                self.attempts[client] = (count + 1, until)
+                raise ApiError(401, "Неверный пароль преподавателя")
+            self.attempts.pop(client, None)
+        payload = f"{int(now) + ADMIN_SESSION_SECONDS}.{secrets.token_hex(18)}"
+        return {"token": payload + "." + self.signature(payload)}
+
+    def authorize(self, authorization):
+        scheme, _, token = (authorization or "").partition(" ")
+        if scheme.lower() == "bearer" and re.fullmatch(r"[0-9]{10,11}\.[a-f0-9]{36}\.[a-f0-9]{64}", token):
+            payload, signature = token.rsplit(".", 1)
+            if int(payload.split(".", 1)[0]) > time.time() and hmac.compare_digest(signature, self.signature(payload)):
+                return
+        raise ApiError(401, "Войдите с паролем преподавателя")
+
+
 class MapHandler(BaseHTTPRequestHandler):
     server_version = "MWB"
     sys_version = ""
@@ -153,7 +97,7 @@ class MapHandler(BaseHTTPRequestHandler):
         self.connection.settimeout(15)
 
     def log_message(self, fmt, *args):
-        # Сервису для занятия достаточно административных сообщений в stdout.
+        # Не журналируем участников и параметры запросов.
         pass
 
     def send_content(self, status, content=b"", mime="application/json; charset=utf-8"):
@@ -163,11 +107,9 @@ class MapHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        # Публичная демонстрация. Координаты доступны всем по ссылке занятия.
-        # Для записи браузер предъявляет секрет участника в теле POST.
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("Access-Control-Max-Age", "600")
         self.end_headers()
         if self.command != "HEAD" and content:
@@ -197,31 +139,51 @@ class MapHandler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path in ("/", "/index.html"):
             self.send_content(200, self.server.homepage, "text/html; charset=utf-8")
-        elif url.path == "/healthz":
+            return
+        if url.path == "/healthz":
             self.send_json(200, {"ok": True})
-        elif url.path == "/api/state":
-            query = parse_qs(url.query, keep_blank_values=True)
-            name = read_room(query.get("room", ["mba"])[0])
-            self.send_json(200, self.server.classroom.snapshot(name))
-        elif url.path == "/favicon.ico":
+            return
+        if url.path == "/favicon.ico":
             self.send_content(204, mime="image/x-icon")
+            return
+        query = parse_qs(url.query, keep_blank_values=True, max_num_fields=16)
+        store = self.server.classroom
+        if url.path.startswith("/api/admin/"):
+            self.server.teacher.authorize(self.headers.get("Authorization"))
+        if url.path == "/api/admin/journal":
+            result = store.journal()
+        elif url.path == "/api/admin/answer":
+            result = store.answer(query.get("id", [""])[0])
+        elif url.path in ("/api/state", "/api/config"):
+            room = read_room(query.get("room", ["mba"])[0])
+            result = store.snapshot(room) if url.path.endswith("/state") else store.config(room)
         else:
             raise ApiError(404, "Страница не найдена")
+        self.send_json(200, result)
 
     def post_route(self):
         path = urlsplit(self.path).path
-        if path not in ("/api/join", "/api/point", "/api/reset"):
-            raise ApiError(404, "Маршрут не найден")
+        if path.startswith("/api/admin/") and path != "/api/admin/login":
+            self.server.teacher.authorize(self.headers.get("Authorization"))
         data = self.read_json()
-        name = read_room(data.get("room", "mba"))
-        board = self.server.classroom
-        if path == "/api/join":
-            result = board.join(name, data.get("joinKey"))
+        if path == "/api/admin/login":
+            self.send_json(200, self.server.teacher.login(data.get("password"), self.client_address[0]))
+            return
+        store = self.server.classroom
+        room = read_room(data.get("room", "mba"))
+        if path == "/api/admin/config":
+            result = store.configure(room, data.get("discipline"), data.get("groups"))
+        elif path == "/api/join":
+            result = store.join(room, data.get("joinKey"), data.get("fullName"), data.get("group"))
         elif path == "/api/reset":
-            result = board.change(name, data.get("token"))
-        else:
+            result = store.change(room, data.get("token"))
+        elif path == "/api/point":
             company, point = read_point(data)
-            result = board.change(name, data.get("token"), company, point)
+            result = store.change(room, data.get("token"), company, point)
+        elif path == "/api/submit":
+            result = store.submit(room, data.get("token"))
+        else:
+            raise ApiError(404, "Маршрут не найден")
         self.send_json(200, result)
 
     def dispatch(self, route):
@@ -231,9 +193,13 @@ class MapHandler(BaseHTTPRequestHandler):
             except ApiError as exc:
                 self.send_json(exc.status, {"error": str(exc)})
             except ValueError:
-                self.send_json(400, {"error": "Некорректный адрес запроса"})
+                self.send_json(400, {"error": "Проверьте параметры запроса"})
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
+        except Exception as exc:
+            # В журнал попадает тип исключения, без запросов, ФИО и строк подключения.
+            print(f"Ошибка обработки запроса: {type(exc).__name__}", file=sys.stderr, flush=True)
+            self.send_json(503, {"error": "Сервис временно недоступен. Повторите запрос"})
 
     def do_GET(self):
         self.dispatch(self.get_route)
@@ -251,13 +217,11 @@ class MapServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
 
-    def __init__(self, address):
-        self.classroom = Classroom()
+    def __init__(self, address, classroom, teacher):
+        self.classroom = classroom
+        self.teacher = teacher
         self.homepage = render_html().encode("utf-8")
         super().__init__(address, MapHandler)
-
-    def service_actions(self):
-        self.classroom.cleanup()
 
 
 def api_origin(url):
@@ -299,19 +263,33 @@ def main():
     except ValueError:
         parser.error("Порт должен быть целым числом от 1 до 65535")
     host = args.host or ("0.0.0.0" if "PORT" in os.environ or "RENDER" in os.environ else "127.0.0.1")
+    password = os.environ.get("TEACHER_PASSWORD", "")
+    if not 12 <= len(password) <= 1024:
+        parser.error("Задайте TEACHER_PASSWORD длиной от 12 до 1024 символов")
+    database_url = os.environ.get("DATABASE_URL")
+    if os.environ.get("RENDER") and not database_url:
+        parser.error("Для сохранения журнала на Render задайте DATABASE_URL")
+    sqlite_path = os.environ.get("SQLITE_PATH")
+    if not database_url and not sqlite_path:
+        folder = Path.home() / ".mwb-map"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        sqlite_path = str(folder / "classroom.sqlite3")
     try:
-        server = MapServer((host, port))
+        classroom = Records(database_url=database_url, sqlite_path=sqlite_path)
+    except Exception as exc:
+        parser.exit(1, f"Не удалось открыть хранилище ({type(exc).__name__}). Проверьте DATABASE_URL, установку зависимостей или путь SQLite.\n")
+    try:
+        server = MapServer((host, port), classroom, TeacherAccess(password))
     except OSError as exc:
         parser.exit(1, f"Не удалось открыть сервер на {host}:{port}: {exc}\n")
     with server:
-        print(f"MWB запущен на {host}:{port}. Локальная карта: http://127.0.0.1:{port}/?room=mba", flush=True)
+        print(f"Карта запущена на {host}:{port}. Экран преподавателя: http://127.0.0.1:{port}/?room=mba-01&view=teacher", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
 
 
-# Страница встроена в этот файл. В режиме pages адрес API подставляется при сборке.
 HTML_TEMPLATE = r'''<!doctype html>
 <html lang="ru">
   <head>
@@ -319,7 +297,7 @@ HTML_TEMPLATE = r'''<!doctype html>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="api-base" content="__API_BASE__">
     <meta name="color-scheme" content="light">
-    <title>Карта позиционирования · Практикум MBA</title>
+    <title>Карта позиционирования</title>
     <style>
     :root {
       font: 16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
@@ -923,13 +901,30 @@ HTML_TEMPLATE = r'''<!doctype html>
         margin-top: 15px;
       }
     }
+    .entry, .tool-box { padding: clamp(14px, 2vw, 23px); margin-bottom: 12px; }
+    .entry p { margin-top: 5px; }
+    .fields { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 14px; }
+    .fields label { display: grid; gap: 5px; min-width: 0; width: min(100%, 315px); color: var(--navy); font-size: .9rem; font-weight: 600; }
+    .fields input,.fields select,.fields textarea { width: 100%; padding: 8px 10px; min-height: 39px; border: 1px solid #bdcad8; border-radius: 6px; background: white; color: var(--navy); font: inherit; }
+    .fields textarea { resize: vertical; }
+    .feedback:not(:empty) { margin: 10px 0; font-size: .92rem; color: var(--plum); }
+    .tool-box summary { cursor: pointer; color: var(--navy); font-weight: 650; }
+    .journal-head,.submit-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 14px 0 3px; color: var(--muted); font-size: .88rem; }
+    .submit-strip { border-top: 1px solid var(--line); padding-top: 12px; }
+    .table-wrap { overflow-x: auto; margin-top: 8px; }
+    .table-wrap table { width: 100%; text-align: left; border-collapse: collapse; }
+    .table-wrap th,.table-wrap td { padding: 9px 10px; border-bottom: 1px solid var(--line); }
+    .table-wrap th { color: var(--muted); font-size: .84rem; }
+    .table-wrap a { color: var(--navy); }
+    #answerMeta, #answerName, #disciplineLabel, .table-wrap td { overflow-wrap: anywhere; }
+    @media print { .admin-tools, #loginPanel, #submissionControls { display: none; } }
   </style>
   </head>
   <body>
     <main class="page">
       <header>
         <div>
-          <div class="course">Практикум MBA</div>
+          <div class="course" id="disciplineLabel">Практикум</div>
           <h1>Позиционирование автопроизводителей</h1>
           <p class="sub" id="intro">Выберите компанию, затем нажмите на карту. Свою точку можно перетащить в другое место.</p>
         </div>
@@ -940,17 +935,58 @@ HTML_TEMPLATE = r'''<!doctype html>
           <span id="identity" class="who"></span>
         </div>
         <div class="actions">
-          <button type="button" id="share">Ссылка для студентов</button>
-          <a id="teacherLink" class="button-link" target="_blank" rel="noopener">Экран преподавателя</a>
+          <a class="button-link" id="backToRoom" hidden>К экрану преподавателя</a>
+          <button type="button" id="logOut" hidden>Выйти</button>
+          <button type="button" id="share" hidden>Ссылка для студентов</button>
+          <a hidden id="teacherLink" class="button-link" target="_blank" rel="noopener">Экран преподавателя</a>
         </div>
         <label class="room-link" id="shareFallback" hidden>Скопируйте ссылку <input id="roomUrl" readonly>
         </label>
       </div>
       <noscript>Для общей карты включите JavaScript в браузере.</noscript>
-      <div class="layout">
+      <section class="panel entry" hidden id="enrollPanel">
+        <h2>Вход на практикум</h2>
+        <p id="enrollInfo">Укажите ФИО и выберите свою группу. ФИО будет видно преподавателю в журнале.</p>
+        <form id="enrollForm" class="fields" hidden>
+          <label>Фамилия, имя, отчество (при наличии)<input id="fullName" name="name" autocomplete="name" maxlength="160" required></label>
+          <label>Группа<select id="groupSelect" required></select></label>
+          <button class="primary" type="submit">Открыть карту</button>
+        </form>
+        <p class="feedback" role="status" id="enrollMsg"></p>
+      </section>
+      <section class="panel entry" hidden id="loginPanel">
+        <h2>Вход преподавателя</h2>
+        <form id="loginForm" class="fields">
+          <label>Пароль преподавателя<input id="password" type="password" autocomplete="current-password" maxlength="1024" required></label>
+          <button class="primary" type="submit">Войти</button>
+        </form>
+        <p class="feedback" role="status" id="loginMsg"></p>
+      </section>
+      <section id="adminPanel" class="admin-tools" aria-label="Управление практикумом" hidden>
+        <details id="settingsBox" class="panel tool-box">
+          <summary>Настройки занятия</summary>
+          <form id="settingsForm" class="fields">
+            <label>Название дисциплины<input id="discipline" maxlength="160" required></label>
+            <label>Номера групп, по одному на строке<textarea id="groupList" rows="3" required></textarea></label>
+            <button type="submit" class="primary">Сохранить</button>
+          </form>
+          <p class="feedback" role="status" id="settingsMsg"></p>
+        </details>
+        <details id="journalBox" class="panel tool-box">
+          <summary>Журнал сданных работ</summary>
+          <div class="journal-head"><span>Все занятия · время московское (UTC+3)</span><button type="button" id="refreshJournal">Обновить</button></div>
+          <p class="feedback" role="status" id="journalMsg"></p>
+          <div class="table-wrap" id="journalTable" hidden>
+            <table><thead><tr><th>ФИО студента</th><th>Группа</th><th>Дисциплина</th><th>Дата и время сдачи</th><th>Работа</th></tr></thead><tbody id="journalRows"></tbody></table>
+          </div>
+        </details>
+      </section>
+      <div id="answerPanel" class="panel entry" hidden><h2 id="answerName"></h2><p id="answerMeta"></p></div>
+      <p class="feedback" id="pageMsg" role="status"></p>
+      <div class="layout" hidden id="mapLayout">
         <section class="panel map-panel" aria-label="Общая карта">
           <div class="map-top">
-            <h2>Карта позиций</h2>
+            <h2 id="mapTitle">Карта позиций</h2>
             <label class="filter">
               <span>Показать</span>
               <select id="participantFilter" aria-label="Показать ответы участника">
@@ -969,6 +1005,10 @@ HTML_TEMPLATE = r'''<!doctype html>
           <p class="statusline" id="mapStatus"></p>
           <div id="pointInfo" class="inspect"></div>
           <p id="notice" role="status" aria-live="polite"></p>
+          <div id="submissionControls" class="submit-strip" hidden>
+            <button class="primary" type="button" id="submitWork">Сдать карту</button>
+            <span id="submissionStatus" role="status"></span>
+          </div>
         </section>
         <aside class="sidebar">
           <section class="panel side-panel">
@@ -1048,14 +1088,19 @@ const requestedRoom = params.get('room');
 const room = requestedRoom === null ? 'mba' : requestedRoom;
 const validRoom = /^[A-Za-z0-9_-]{1,48}$/.test(room);
 const teacher = params.get('view') === 'teacher';
+const answerId = teacher ? params.get('answer') : null;
 const rawBase = document.querySelector('meta[name="api-base"]').content.trim();
 const apiBase = rawBase.startsWith('__') ? '' : rawBase.replace(/\/+$/, '');
-const participantStore = 'mwb-session-v1:' + JSON.stringify([
+const participantStore = 'mwb-record-session-v2:' + JSON.stringify([
     apiBase,
     room
 ]);
 let session = null, userKey = '', selected = 'mwb', participants = [], filter = '', inspected = null;
 let online = false, writing = false, reading = false, revision = 0, drag = null, view = null;
+const adminStore = 'mwb-teacher-v2:' + apiBase;
+const clock = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'medium' });
+let adminToken = '', config = null, configTime = 0, journalTime = 0, answerTime = 0;
+let loadingTick = false, journalLoading = false, recovering = false, answerLoaded = false;
 let formSignature = '', lastPeopleKey = '', pollTimer;
 function notice(message, error = false) {
     const n = byId('notice');
@@ -1109,7 +1154,7 @@ function myPoint() {
     return getOwn()?.points[selected] || null;
 }
 function mayEdit() {
-    return !teacher && validRoom && online && !writing && !!session && (!filter || Number(filter) === session.id);
+    return !teacher && validRoom && online && !writing && !!session && !session.submittedAt && (!filter || Number(filter) === session.id);
 }
 function newKey() {
     const data = new Uint8Array(20);
@@ -1134,16 +1179,18 @@ function restore() {
     if (Number.isSafeInteger(s?.id) && s.id > 0 && typeof s.token === 'string' && s.token.length) session = {
         id: s.id,
         token: s.token,
-        generation: typeof s.generation === 'string' ? s.generation : null
+        generation: s.generation || null,
+        submittedAt: s.submittedAt || null
     };
     remember();
 }
-async function request(path, body) {
+async function request(path, body, bearer) {
     const ctrl = new AbortController();
     const timeout = setTimeout(()=>ctrl.abort(), 12000);
     try {
         const options = {
             signal: ctrl.signal,
+            headers: {},
             cache: 'no-store',
             credentials: 'omit',
             referrerPolicy: 'no-referrer'
@@ -1155,9 +1202,11 @@ async function request(path, body) {
             };
             options.body = JSON.stringify(body);
         }
+        if (bearer) options.headers.Authorization = 'Bearer ' + bearer;
         const response = await fetch(apiBase + '/api/' + path, options);
         if (!response.ok) {
-            const err = new Error('HTTP ' + response.status);
+            const data = await response.json().catch(()=>({}));
+            const err = new Error(data.error || 'Ошибка связи (HTTP ' + response.status + ')');
             err.status = response.status;
             throw err;
         }
@@ -1166,17 +1215,19 @@ async function request(path, body) {
         clearTimeout(timeout);
     }
 }
-async function join() {
+async function join(profile = {}) {
     const data = await request('join', {
         room,
-        joinKey: userKey
+        joinKey: userKey,
+        ...profile
     });
     if (!(Number.isSafeInteger(data.id) && data.id > 0 && typeof data.token === 'string' && data.token)) throw new Error('Сервер не выдал номер участника');
     const previousId = session?.id;
     session = {
         id: data.id,
         token: data.token,
-        generation: typeof data.generation === 'string' ? data.generation : null
+        generation: data.generation || null,
+        submittedAt: data.submittedAt || null
     };
     if (previousId && filter === String(previousId)) filter = String(session.id);
     remember();
@@ -1244,11 +1295,18 @@ function renderPeople() {
     byId('participantDetails').replaceChildren(...items);
 }
 function renderControls() {
-    byId('identity').textContent = teacher ? 'Экран преподавателя' : session ? 'Вы — Участник ' + session.id : 'Получение номера…';
+    byId('identity').textContent = teacher ? 'Преподаватель' : session ? 'Участник ' + session.id : '';
+    byId('submissionControls').hidden = teacher || !session;
+    const complete = keys.every(k=>validPoint(getOwn()?.points[k]));
+    byId('submitWork').hidden = !!session?.submittedAt;
+    byId('submitWork').disabled = !complete || !mayEdit();
+    byId('submissionStatus').textContent = session?.submittedAt ? 'Карта сдана ' + displayTime(session.submittedAt) + ' МСК' :
+        complete ? 'После сдачи координаты будут зафиксированы' : 'Для сдачи поставьте три точки';
+
     renderPeople();
     renderForm();
     const count = Object.keys(getOwn()?.points || {}).length;
-    byId('mapStatus').textContent = teacher ? 'При совпадении позиций число внутри кружка показывает количество точек. Фильтр раскрывает ответ отдельного участника.' : filter && Number(filter) !== session?.id ? 'Вы смотрите чужую расстановку. Чтобы поставить свою точку, выберите «Все участники».' : 'Ваши точки: ' + count + ' из 3. На общей карте видны ответы всей группы.';
+    byId('mapStatus').textContent = answerId ? 'Сохранённые координаты на момент сдачи' : teacher ? 'При совпадении позиций число внутри кружка показывает количество точек. Фильтр раскрывает ответ отдельного участника.' : filter && Number(filter) !== session?.id ? 'Вы смотрите чужую расстановку. Чтобы поставить свою точку, выберите «Все участники».' : 'Ваши точки: ' + count + ' из 3. На общей карте видны ответы всей группы.';
 }
 function setSelected(key) {
     selected = key;
@@ -1263,11 +1321,10 @@ function setOffline(error) {
     else connection('offline', 'Нет связи. Переподключение…');
 }
 async function sync() {
-    if (!validRoom || reading || writing) return;
+    if (!validRoom || answerId || reading || writing || (!teacher && !session)) return;
     reading = true;
     const snapshot = revision;
     try {
-        if (!teacher && !session) await join();
         let snapshotData = await request('state?room=' + encodeURIComponent(room));
         let data = safeParticipants(snapshotData.participants);
         if (snapshot !== revision || writing) return;
@@ -1282,7 +1339,10 @@ async function sync() {
         participants = data;
         connection('online', 'На связи');
     } catch (e) {
-        if (snapshot === revision && !writing) setOffline(e);
+        if (snapshot === revision && !writing) {
+            if (!teacher && [400, 401, 403, 404].includes(e.status)) forgetStudent();
+            setOffline(e);
+        }
     } finally{
         reading = false;
         renderControls();
@@ -1305,6 +1365,7 @@ async function writePoint(path, payload = {}) {
         try {
             result = await send();
         } catch (e) {
+            if (e.status === 409) await join();
             if (e.status !== 401) throw e;
             await join();
             result = await send();
@@ -1334,7 +1395,7 @@ async function writePoint(path, payload = {}) {
         connection('online', 'На связи');
     } catch (e) {
         if (!e.status || e.status >= 500 || e.status === 429) setOffline(e);
-        notice('Изменение не подтверждено. Проверьте соединение и повторите.', true);
+        notice(e.status ? e.message : 'Изменение не подтверждено. Проверьте соединение и повторите.', true);
     } finally{
         writing = false;
         renderControls();
@@ -1628,15 +1689,261 @@ function coordinates(event, clamped) {
         v: clamp(Math.round(5 + (g.bottom - y) / (g.bottom - g.top) * 140), 5, 145)
     };
 }
+function displayTime(value) {
+    return clock.format(new Date(value));
+}
+function setDiscipline(name) {
+    byId('disciplineLabel').textContent = name || 'Практикум';
+    document.title = name ? name + ' · Карта позиционирования' : 'Карта позиционирования';
+}
+function showSections() {
+    const privateView = teacher && !!adminToken;
+    const showStudent = !teacher && !!session && !recovering;
+    byId('loginPanel').hidden = !teacher || privateView;
+    byId('enrollPanel').hidden = teacher || showStudent;
+    byId('enrollForm').hidden = !config?.configured || recovering;
+    byId('enrollInfo').textContent = recovering ? 'Восстанавливаем вашу работу…' :
+        config?.configured ? 'ФИО и группа будут указаны в журнале преподавателя. На общей карте виден ваш номер участника.' :
+        config ? 'Преподаватель ещё не задал дисциплину и группы для этой комнаты.' : 'Загружаем настройки занятия…';
+    byId('adminPanel').hidden = !privateView || !!answerId;
+    byId('answerPanel').hidden = !privateView || !answerId || !answerLoaded;
+    byId('mapLayout').hidden = !(showStudent || (privateView && (!answerId || answerLoaded)));
+    byId('logOut').hidden = !privateView;
+    byId('share').hidden = !privateView || !!answerId || !config?.configured;
+    byId('backToRoom').hidden = !privateView || !answerId;
+}
+function forgetStudent() {
+    session = null;
+    recovering = false;
+    participants = [];
+    filter = '';
+    remember();
+    showSections();
+}
+function applyConfig(data) {
+    const changed = !config || config.discipline !== data.discipline ||
+        JSON.stringify(config.groups) !== JSON.stringify(data.groups);
+    config = data;
+    setDiscipline(data.discipline);
+    if (changed) {
+        const select = byId('groupSelect');
+        const selectedGroup = select.value;
+        select.replaceChildren(new Option('Выберите группу', ''));
+        for (const group of data.groups || []) select.add(new Option(group, group));
+        if ((data.groups || []).includes(selectedGroup)) select.value = selectedGroup;
+        if (!teacher || byId('settingsForm').dataset.dirty !== 'yes') {
+            byId('discipline').value = data.discipline || '';
+            byId('groupList').value = (data.groups || []).join('\n');
+        }
+        if (teacher && !data.configured) byId('settingsBox').open = true;
+    }
+    showSections();
+}
+function describeError(error) {
+    return error.status ? error.message : 'Не удалось связаться с сервером. Проверьте соединение и повторите.';
+}
+function setTeacherToken(token) {
+    try {
+        if (token) sessionStorage.setItem(adminStore, token);
+        else sessionStorage.removeItem(adminStore);
+    } catch {}
+    adminToken = token;
+    journalTime = answerTime = 0;
+    answerLoaded = false;
+    byId('journalRows').replaceChildren();
+    byId('journalTable').hidden = true;
+    byId('journalMsg').textContent = '';
+    byId('pageMsg').textContent = '';
+    byId('answerName').textContent = '';
+    byId('answerMeta').textContent = '';
+    if (!token) {
+        participants = []; filter = ''; inspected = null;
+        byId('pointInfo').textContent = '';
+        byId('settingsMsg').textContent = '';
+        byId('settingsForm').dataset.dirty = '';
+        config = null; configTime = 0;
+        setDiscipline('');
+        renderControls(); draw();
+        connection('pending', 'Требуется вход');
+    }
+    showSections();
+}
+async function privateRequest(path, body) {
+    const token = adminToken;
+    if (!token) throw new Error('Войдите как преподаватель');
+    try {
+        const data = await request('admin/' + path, body, token);
+        if (token !== adminToken) throw new Error('Сеанс завершён');
+        return data;
+    } catch (e) {
+        if (e.status === 401 && adminToken === token) {
+            setTeacherToken('');
+            byId('loginMsg').textContent = 'Срок входа истёк. Введите пароль ещё раз.';
+        }
+        throw e;
+    }
+}
+async function refreshJournal() {
+    if (!adminToken || answerId || journalLoading) return;
+    journalLoading = true;
+    try {
+        const {submissions} = await privateRequest('journal');
+        const rows = submissions.map(record=>{
+            const tr = document.createElement('tr');
+            for (const value of [record.fullName, record.group, record.discipline, displayTime(record.submittedAt)]) {
+                const td = document.createElement('td');
+                td.textContent = value; tr.append(td);
+            }
+            const td = document.createElement('td'), link = document.createElement('a');
+            const url = new URL(roomURL(true));
+            url.searchParams.set('room', record.room);
+            url.searchParams.set('answer', record.submissionId);
+            link.href = url.href;
+            link.textContent = 'Открыть карту';
+            td.append(link); tr.append(td);
+            return tr;
+        });
+        byId('journalRows').replaceChildren(...rows);
+        byId('journalTable').hidden = !rows.length;
+        byId('journalMsg').textContent = rows.length ? '' : 'Сданных работ пока нет';
+        journalTime = Date.now();
+    } catch (e) {
+        if (adminToken) byId('journalMsg').textContent = describeError(e);
+    } finally { journalLoading = false; }
+}
+async function loadAnswer() {
+    const entry = await privateRequest('answer?id=' + encodeURIComponent(answerId));
+    participants = safeParticipants([{id: entry.participantId, points: entry.points}]);
+    filter = String(entry.participantId);
+    setDiscipline(entry.discipline);
+    byId('roomName').textContent = entry.room;
+    byId('answerName').textContent = entry.fullName;
+    byId('answerMeta').textContent = 'Группа ' + entry.group + ' · Сдано ' + displayTime(entry.submittedAt) + ' МСК';
+    byId('intro').textContent = 'Индивидуальная карта на момент сдачи работы';
+    byId('mapTitle').textContent = 'Сданная карта';
+    byId('participantFilter').closest('label').hidden = true;
+    byId('participants').hidden = true;
+    const back = new URL(roomURL(true));
+    back.searchParams.set('room', entry.room);
+    back.hash = 'journal';
+    byId('backToRoom').href = back.href;
+    answerLoaded = true;
+    answerTime = Date.now();
+    showSections();
+    renderControls(); draw();
+    byId('participantsTitle').textContent = 'Координаты студента';
+    connection('online', 'Работа сдана');
+}
+async function tick() {
+    if (!validRoom || loadingTick) return;
+    if (teacher && !adminToken) { connection('pending', 'Требуется вход'); return; }
+    loadingTick = true;
+    try {
+        if (answerId) {
+            if (!answerLoaded || Date.now() - answerTime > 60000) await loadAnswer();
+        } else {
+            if (!config || Date.now() - configTime > 10000) {
+                const data = await request('config?room=' + encodeURIComponent(room));
+                applyConfig(data); configTime = Date.now();
+            }
+            if (recovering && !config.configured) forgetStudent();
+            if (recovering && config.configured) {
+                try { await join(); }
+                catch (e) {
+                    if (![400, 401, 403, 404].includes(e.status)) throw e;
+                    forgetStudent();
+                }
+                recovering = false; showSections();
+            }
+            if (!teacher && !session) connection('online', 'На связи');
+            else await sync();
+            if (teacher && byId('journalBox').open && Date.now() - journalTime > 8000) await refreshJournal();
+        }
+        byId('pageMsg').textContent = '';
+    } catch (e) {
+        if (!teacher || adminToken) {
+            byId('pageMsg').textContent = describeError(e);
+            setOffline(e);
+        }
+    } finally { loadingTick = false; }
+}
+byId('loginForm').addEventListener('submit', async event=>{
+    event.preventDefault();
+    const button = byId('loginForm').querySelector('button');
+    if (button.disabled) return;
+    button.disabled = true;
+    byId('loginMsg').textContent = '';
+    try {
+        const result = await request('admin/login', {password: byId('password').value});
+        setTeacherToken(result.token);
+        byId('password').value = '';
+        await tick();
+    } catch (e) { byId('loginMsg').textContent = describeError(e); }
+    finally { button.disabled = false; }
+});
+byId('logOut').addEventListener('click', ()=>setTeacherToken(''));
+byId('settingsForm').addEventListener('input', ()=>{ byId('settingsForm').dataset.dirty = 'yes'; });
+byId('settingsForm').addEventListener('submit', async event=>{
+    event.preventDefault();
+    const button = byId('settingsForm').querySelector('button');
+    if (button.disabled) return;
+    button.disabled = true;
+    byId('settingsMsg').textContent = '';
+    const discipline = byId('discipline').value.trim();
+    const groups = byId('groupList').value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    try {
+        const data = await privateRequest('config', {room, discipline, groups});
+        byId('settingsForm').dataset.dirty = '';
+        applyConfig(data); configTime = Date.now();
+        byId('settingsMsg').textContent = 'Сохранено. Можно отправить ссылку студентам.';
+    } catch (e) { byId('settingsMsg').textContent = describeError(e); }
+    finally { button.disabled = false; }
+});
+byId('journalBox').addEventListener('toggle', ()=>{ if (byId('journalBox').open) void refreshJournal(); });
+byId('refreshJournal').addEventListener('click', ()=>void refreshJournal());
+byId('enrollForm').addEventListener('submit', async event=>{
+    event.preventDefault();
+    const button = byId('enrollForm').querySelector('button');
+    if (button.disabled || !config?.configured) return;
+    button.disabled = true;
+    byId('enrollMsg').textContent = '';
+    try {
+        await join({fullName: byId('fullName').value.trim(), group: byId('groupSelect').value});
+        byId('fullName').value = '';
+        showSections(); await sync();
+    } catch (e) { byId('enrollMsg').textContent = describeError(e); }
+    finally { button.disabled = false; }
+});
+byId('submitWork').addEventListener('click', async ()=>{
+    if (!mayEdit() || !keys.every(k=>validPoint(getOwn()?.points[k]))) return;
+    if (!confirm('Сдать карту преподавателю? После сдачи координаты будут зафиксированы.')) return;
+    writing = true; revision++; renderControls();
+    try {
+        const result = await request('submit', {room, token: session.token});
+        session.submittedAt = result.submittedAt;
+        remember();
+        notice('Работа появилась в журнале преподавателя.');
+    } catch (e) { notice(describeError(e), true); }
+    finally { writing = false; renderControls(); void sync(); }
+});
+
 function initialize() {
     byId('roomName').textContent = room;
     byId('teacherLink').href = roomURL(true);
     byId('teacherLink').hidden = teacher;
+    byId('backToRoom').href = roomURL(true) + '#journal';
+    if (teacher) {
+        try { adminToken = sessionStorage.getItem(adminStore) || ''; } catch {}
+        byId('journalBox').open = location.hash === '#journal';
+    }
     if (teacher) {
         byId('intro').textContent = 'Наблюдайте за общей картой или выберите участника для разбора его ответа.';
         byId('editPanel').hidden = true;
         byId('companyBar').hidden = true;
-    } else if (validRoom) restore();
+    } else if (validRoom) {
+        restore();
+        recovering = !!session;
+    }
     for (const k of keys){
         const company = companies[k];
         const b = document.createElement('button');
@@ -1666,13 +1973,12 @@ function initialize() {
     if (!validRoom) {
         connection('offline', 'Некорректный адрес');
         byId('identity').textContent = '';
-        notice('Имя комнаты должно содержать от 1 до 48 латинских букв, цифр, знаков «-» или «_». Проверьте ссылку преподавателя.', true);
+        byId('pageMsg').textContent = 'Имя комнаты должно содержать от 1 до 48 латинских букв, цифр, знаков «-» или «_». Проверьте ссылку преподавателя.';
         return;
     }
-    void sync();
-    pollTimer = setInterval(()=>{
-        if (!document.hidden) void sync();
-    }, 2300);
+    showSections();
+    void tick();
+    pollTimer = setInterval(()=>{ if (!document.hidden) void tick(); }, 2300);
 }
 byId('participantFilter').addEventListener('change', (e)=>{
     filter = e.target.value;
@@ -1793,9 +2099,9 @@ svg.addEventListener('keydown', (e)=>{
 });
 if ('ResizeObserver' in window) new ResizeObserver(()=>draw()).observe(svg);
 else window.addEventListener('resize', draw);
-window.addEventListener('online', ()=>void sync());
+window.addEventListener('online', ()=>void tick());
 document.addEventListener('visibilitychange', ()=>{
-    if (!document.hidden) void sync();
+    if (!document.hidden) void tick();
 });
 initialize();
   </script>
